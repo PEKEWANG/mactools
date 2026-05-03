@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+#
+# resize - Resize image files by dimensions or target file size
+# Dependencies: ImageMagick (convert/magick) or sips (macOS built-in fallback)
+#
+# Usage:
+#   resize <file> <width>x<height>       Resize to exact dimensions (may distort)
+#   resize <file> <width>x               Resize to width, keep aspect ratio
+#   resize <file> x<height>              Resize to height, keep aspect ratio
+#   resize <file> 50%                    Scale by percentage
+#   resize <file> 1mb                    Compress to target file size
+#   resize <file> 500kb                  Compress to target file size
+#
+# Options:
+#   -o, --output <file>   Output file (default: overwrite original)
+#   -q, --quality <1-100> JPEG/WebP quality (default: 90)
+#   -k, --keep            Keep aspect ratio when both width and height given
+#   -h, --help            Show this help
+
+set -euo pipefail
+
+usage() {
+    sed -n '4,18p' "$0" | sed 's/^# \?//'
+    exit 0
+}
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+# Defaults
+OUTPUT=""
+QUALITY=90
+KEEP_RATIO=false
+
+# Parse arguments
+POSITIONAL=()
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage ;;
+        -o|--output) OUTPUT="$2"; shift 2 ;;
+        -q|--quality) QUALITY="$2"; shift 2 ;;
+        -k|--keep) KEEP_RATIO=true; shift ;;
+        -*) die "Unknown option: $1" ;;
+        *) POSITIONAL+=("$1"); shift ;;
+    esac
+done
+
+[[ ${#POSITIONAL[@]} -ge 2 ]] || die "Usage: resize <file> <size> [-o output]"
+
+INPUT="${POSITIONAL[0]}"
+SIZE="${POSITIONAL[1]}"
+
+[[ -f "$INPUT" ]] || die "File not found: $INPUT"
+
+# Determine output path
+if [[ -z "$OUTPUT" ]]; then
+    OUTPUT="$INPUT"
+fi
+
+# Detect available tool
+use_tool=""
+if command -v magick &>/dev/null; then
+    use_tool="magick"
+elif command -v convert &>/dev/null && convert --version 2>&1 | grep -qi imagemagick; then
+    use_tool="imagemagick"
+elif [[ "$(uname -s)" == "Darwin" ]] && command -v sips &>/dev/null; then
+    use_tool="sips"
+else
+    die "No image tool found. Install ImageMagick:\n  macOS:  brew install imagemagick\n  Ubuntu: sudo apt install imagemagick"
+fi
+
+# Get file size in bytes (cross-platform)
+get_file_size() {
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+        stat -f%z "$1"
+    else
+        stat -c%s "$1"
+    fi
+}
+
+# Parse target file size (e.g., 1mb, 500kb, 2gb)
+parse_filesize() {
+    local spec="$1"
+    local num unit
+    TARGET_BYTES=""
+    local lower_spec
+    lower_spec=$(echo "$spec" | tr '[:upper:]' '[:lower:]')
+    if [[ "$lower_spec" =~ ^([0-9]+\.?[0-9]*)(kb|mb|gb)$ ]]; then
+        num="${BASH_REMATCH[1]}"
+        unit="${BASH_REMATCH[2]}"
+        case "$unit" in
+            kb) TARGET_BYTES=$(awk "BEGIN{printf \"%d\", $num * 1024}") ;;
+            mb) TARGET_BYTES=$(awk "BEGIN{printf \"%d\", $num * 1024 * 1024}") ;;
+            gb) TARGET_BYTES=$(awk "BEGIN{printf \"%d\", $num * 1024 * 1024 * 1024}") ;;
+        esac
+        return 0
+    fi
+    return 1
+}
+
+# Compress to target file size using binary search on quality
+compress_to_size() {
+    local target_bytes="$1"
+    local cmd="magick"
+    [[ "$use_tool" == "imagemagick" ]] && cmd="convert"
+
+    local current_size
+    current_size=$(get_file_size "$INPUT")
+
+    # If already under target, just copy
+    if [[ $current_size -le $target_bytes ]]; then
+        [[ "$INPUT" != "$OUTPUT" ]] && cp "$INPUT" "$OUTPUT"
+        echo "Already under target size ($(human_size "$current_size"))"
+        return 0
+    fi
+
+    if [[ "$use_tool" == "sips" ]]; then
+        # sips: iteratively reduce quality (only works for JPEG)
+        local ext="${OUTPUT##*.}"
+        ext="${ext,,}"
+        if [[ "$ext" != "jpg" && "$ext" != "jpeg" ]]; then
+            die "sips file-size compression only supports JPEG. Install ImageMagick for other formats."
+        fi
+        [[ "$INPUT" != "$OUTPUT" ]] && cp "$INPUT" "$OUTPUT"
+        # Try reducing dimensions progressively
+        local scale=100
+        while [[ $scale -gt 5 ]]; do
+            local cur_w cur_h new_w new_h
+            cur_w=$(sips -g pixelWidth "$OUTPUT" | awk '/pixelWidth/{print $2}')
+            cur_h=$(sips -g pixelHeight "$OUTPUT" | awk '/pixelHeight/{print $2}')
+            new_w=$(( cur_w * 90 / 100 ))
+            new_h=$(( cur_h * 90 / 100 ))
+            sips --resampleHeightWidth "$new_h" "$new_w" "$OUTPUT" >/dev/null 2>&1
+            current_size=$(get_file_size "$OUTPUT")
+            if [[ $current_size -le $target_bytes ]]; then
+                return 0
+            fi
+            scale=$(( scale * 90 / 100 ))
+        done
+        echo "Warning: could not reach target size, got $(human_size "$current_size")" >&2
+        return 0
+    fi
+
+    # ImageMagick: binary search on quality first
+    local lo=1 hi="$QUALITY" mid best_q="$QUALITY"
+    local tmpfile
+    tmpfile=$(mktemp /tmp/resize_XXXXXX."${OUTPUT##*.}")
+    trap "rm -f '$tmpfile'" EXIT
+
+    while [[ $lo -le $hi ]]; do
+        mid=$(( (lo + hi) / 2 ))
+        "$cmd" "$INPUT" -quality "$mid" "$tmpfile"
+        current_size=$(get_file_size "$tmpfile")
+        if [[ $current_size -le $target_bytes ]]; then
+            best_q=$mid
+            lo=$(( mid + 1 ))
+        else
+            hi=$(( mid - 1 ))
+        fi
+    done
+
+    # Apply best quality
+    "$cmd" "$INPUT" -quality "$best_q" "$tmpfile"
+    current_size=$(get_file_size "$tmpfile")
+
+    # If quality alone isn't enough, also scale down
+    if [[ $current_size -gt $target_bytes ]]; then
+        local scale=90
+        while [[ $current_size -gt $target_bytes && $scale -gt 5 ]]; do
+            "$cmd" "$INPUT" -resize "${scale}%" -quality "$best_q" "$tmpfile"
+            current_size=$(get_file_size "$tmpfile")
+            scale=$(( scale - 5 ))
+        done
+    fi
+
+    cp "$tmpfile" "$OUTPUT"
+    rm -f "$tmpfile"
+    trap - EXIT
+
+    if [[ $current_size -gt $target_bytes ]]; then
+        echo "Warning: best effort $(human_size "$current_size"), target was $(human_size "$target_bytes")" >&2
+    fi
+}
+
+# Human readable file size
+human_size() {
+    local bytes=$1
+    if [[ $bytes -ge 1048576 ]]; then
+        awk "BEGIN{printf \"%.1fMB\", $bytes/1048576}"
+    elif [[ $bytes -ge 1024 ]]; then
+        awk "BEGIN{printf \"%.0fKB\", $bytes/1024}"
+    else
+        echo "${bytes}B"
+    fi
+}
+
+# Check if size spec is a file size target
+if parse_filesize "$SIZE"; then
+    compress_to_size "$TARGET_BYTES"
+else
+    # Parse dimension spec
+    W="" H="" PCT=""
+    if [[ "$SIZE" =~ ^([0-9]+)%$ ]]; then
+        PCT="${BASH_REMATCH[1]}"
+    elif [[ "$SIZE" =~ ^([0-9]+)x$ ]]; then
+        W="${BASH_REMATCH[1]}"
+    elif [[ "$SIZE" =~ ^x([0-9]+)$ ]]; then
+        H="${BASH_REMATCH[1]}"
+    elif [[ "$SIZE" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+        W="${BASH_REMATCH[1]}"
+        H="${BASH_REMATCH[2]}"
+    else
+        die "Invalid size: $SIZE (use WxH, Wx, xH, N%, Nkb, Nmb)"
+    fi
+
+    resize_with_magick() {
+        local cmd="magick"
+        [[ "$use_tool" == "imagemagick" ]] && cmd="convert"
+
+        local geometry=""
+        if [[ -n "$PCT" ]]; then
+            geometry="${PCT}%"
+        elif [[ -n "$W" && -n "$H" ]]; then
+            if $KEEP_RATIO; then
+                geometry="${W}x${H}"
+            else
+                geometry="${W}x${H}!"
+            fi
+        elif [[ -n "$W" ]]; then
+            geometry="${W}x"
+        elif [[ -n "$H" ]]; then
+            geometry="x${H}"
+        fi
+
+        "$cmd" "$INPUT" -resize "$geometry" -quality "$QUALITY" "$OUTPUT"
+    }
+
+    resize_with_sips() {
+        if [[ "$OUTPUT" != "$INPUT" ]]; then
+            cp "$INPUT" "$OUTPUT"
+        fi
+
+        if [[ -n "$PCT" ]]; then
+            local cur_w cur_h
+            cur_w=$(sips -g pixelWidth "$OUTPUT" | awk '/pixelWidth/{print $2}')
+            cur_h=$(sips -g pixelHeight "$OUTPUT" | awk '/pixelHeight/{print $2}')
+            W=$(( cur_w * PCT / 100 ))
+            H=$(( cur_h * PCT / 100 ))
+            sips --resampleHeightWidth "$H" "$W" "$OUTPUT" >/dev/null
+        elif [[ -n "$W" && -n "$H" ]]; then
+            sips --resampleHeightWidth "$H" "$W" "$OUTPUT" >/dev/null
+        elif [[ -n "$W" ]]; then
+            sips --resampleWidth "$W" "$OUTPUT" >/dev/null
+        elif [[ -n "$H" ]]; then
+            sips --resampleHeight "$H" "$OUTPUT" >/dev/null
+        fi
+    }
+
+    case "$use_tool" in
+        magick|imagemagick) resize_with_magick ;;
+        sips) resize_with_sips ;;
+    esac
+fi
+
+# Report result
+final_size=$(get_file_size "$OUTPUT")
+if command -v identify &>/dev/null; then
+    new_dims=$(identify -format "%wx%h" "$OUTPUT" 2>/dev/null || true)
+elif [[ "$(uname -s)" == "Darwin" ]]; then
+    w=$(sips -g pixelWidth "$OUTPUT" 2>/dev/null | awk '/pixelWidth/{print $2}')
+    h=$(sips -g pixelHeight "$OUTPUT" 2>/dev/null | awk '/pixelHeight/{print $2}')
+    new_dims="${w}x${h}"
+fi
+
+echo "Done: $OUTPUT (${new_dims:-?} $(human_size "$final_size"))"
